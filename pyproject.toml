@@ -29,3 +29,6 @@ packages = ["cbh"]
 
 [tool.setuptools.package-data]
 cbh = ["data/*.json"]
+
+[tool.pytest.ini_options]
+addopts = "--ignore=scripts"
