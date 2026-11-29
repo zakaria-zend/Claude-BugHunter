@@ -14,6 +14,8 @@ from typing import Optional
 
 import requests
 
+from budget import BudgetTracker
+
 logger = logging.getLogger("providers")
 
 
@@ -102,10 +104,12 @@ def _strip_provider_noise(message: dict) -> dict:
 
 
 class ProviderClient:
-    def __init__(self, providers=None):
+    def __init__(self, providers=None, budget_tracker=None):
         self.providers = providers or PROVIDERS
         # in-memory cooldowns: provider_name -> unix_timestamp until which we skip it
         self._cooldowns = {}
+        # persistent daily/per-minute request counters, survives restarts
+        self.budget = budget_tracker or BudgetTracker()
 
     def _is_cooling_down(self, name: str) -> bool:
         until = self._cooldowns.get(name, 0)
@@ -143,6 +147,10 @@ class ProviderClient:
                 logger.info(f"[{provider.name}] skipped (cooling down)")
                 continue
 
+            if not self.budget.can_call(provider.name, provider.fallback_rpd, provider.fallback_rpm):
+                logger.info(f"[{provider.name}] skipped (daily/per-minute budget exhausted)")
+                continue
+
             api_key = os.environ.get(provider.api_key_env)
             if not api_key:
                 logger.warning(f"[{provider.name}] no API key set, skipping")
@@ -151,6 +159,7 @@ class ProviderClient:
             for attempt in range(max_retries_per_provider):
                 try:
                     result = self._call_one(provider, api_key, messages, tools)
+                    self.budget.record(provider.name)
                     return result  # success
                 except requests.exceptions.HTTPError as e:
                     status = e.response.status_code if e.response is not None else None
