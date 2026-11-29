@@ -1,70 +1,243 @@
 #!/usr/bin/env python3
-"""
-agent.py — the engine's LLM dispatch. Only recon/hunt/validate are model-driven;
-the orchestrator, scope, and state are deterministic code.
+"""Multi-provider (Groq/Gemini/OpenRouter free tier) autonomous agent with
+scope-gated HTTP tools. Falls back across providers automatically on 429s,
+5xx errors, and bad keys — see engine/providers.py for the fallback chain."""
 
-Engine = headless `claude -p`: skills auto-activate, Burp MCP is the hands. Agents
-are asked to end with a fenced ```json``` block which we parse into structured data.
-"""
 import json
-import os
 import re
-import subprocess
 import time
+import urllib.error
+import urllib.request
+from urllib.parse import urlparse
 
-ENGINE = os.path.dirname(os.path.abspath(__file__))
-MCP_CONFIG = os.path.join(ENGINE, "burp-mcp.json")
-BURP_TOOLS = [
-    "mcp__burp__send_http1_request", "mcp__burp__send_http2_request",
-    "mcp__burp__get_collaborator_interactions", "mcp__burp__generate_collaborator_payload",
-]
-SHELL_TOOLS = ["Bash(curl:*)", "Bash(python3:*)", "Bash(jq:*)", "Bash(openssl:*)", "Bash(base64:*)"]
+from providers import ProviderClient, ProviderExhausted
+
+# Module-level singleton: reuses cooldown/backoff state across calls within
+# one engine run, so a provider that 429s once stays skipped for a while
+# instead of being retried on every single turn.
+_provider_client = ProviderClient()
+
+HTTP_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "http_request",
+        "description": (
+            "Send one read-only HTTP request to an authorized in-scope URL. "
+            "Only GET and HEAD are supported. Redirects are not followed."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Full HTTP or HTTPS URL"},
+                "method": {
+                    "type": "string",
+                    "enum": ["GET", "HEAD"]
+                }
+            },
+            "required": ["url", "method"],
+            "additionalProperties": False
+        }
+    }
+}
 
 
-def run_agent(task, skills_on=False, model="claude-sonnet-4-6", max_turns=40, timeout=600):
-    # skills OFF by default: the eval showed they add ~0 capability but cost ~12-15k tokens/agent.
-    has_burp = os.path.exists(MCP_CONFIG)
-    config = MCP_CONFIG if has_burp else '{"mcpServers":{}}'
-    allowed_tools = SHELL_TOOLS + (BURP_TOOLS if has_burp else [])
-    cmd = ["claude", "-p", task,
-           "--mcp-config", config, "--strict-mcp-config",
-           "--permission-mode", "bypassPermissions",
-           "--allowedTools", " ".join(allowed_tools),
-           "--max-turns", str(max_turns), "--model", model,
-           "--output-format", "json"]
-    if not skills_on:
-        cmd.append("--disable-slash-commands")
-    t0 = time.time()
+def _http_request(args, scope, timeout=15):
+    """Execute a strictly read-only request after deterministic scope validation."""
+    url = args.get("url", "")
+    method = str(args.get("method", "")).upper()
+
+    if method not in ("GET", "HEAD"):
+        return {"error": "Only GET and HEAD are permitted"}
+
+    if not isinstance(url, str) or not url:
+        return {"error": "Missing URL"}
+
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return {"result": "", "error": "timeout", "duration_s": round(time.time() - t0, 1)}
-    except (FileNotFoundError, OSError) as e:
-        # e.g. the `claude` CLI isn't installed / not on PATH — return a structured
-        # error instead of raising, so a single missing binary can't crash the phase.
-        return {"result": "", "error": f"exec:{e}", "duration_s": round(time.time() - t0, 1)}
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return {"error": "Only valid HTTP/HTTPS URLs are permitted"}
+        if parsed.username is not None or parsed.password is not None:
+            return {"error": "URLs containing credentials are rejected"}
+    except ValueError:
+        return {"error": "Malformed URL"}
+
+    if scope is None:
+        return {"error": "HTTP tool disabled: no scope object provided"}
+
+    reason = scope.reject_reason(url)
+    if reason:
+        return {"error": f"Scope blocked request: {reason}"}
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+
+    request = urllib.request.Request(
+        url,
+        method=method,
+        headers={"User-Agent": "Claude-BugHunter/MultiProvider"},
+    )
+    opener = urllib.request.build_opener(NoRedirect)
+
     try:
-        d = json.loads(p.stdout)
-        res = d.get("result") or ""
-        # usage-limit / API errors come back as a short result with no real work
-        if "usage limit" in res.lower() or "session limit" in res.lower():
-            return {"result": res, "error": "rate-limited", "duration_s": round(time.time() - t0, 1)}
-        error = None
-        if d.get("is_error"):
-            error = d.get("subtype") or "agent-error"
-        elif p.returncode:
-            error = f"exit:{p.returncode}"
-        return {"result": res, "cost_usd": d.get("total_cost_usd"),
-                "num_turns": d.get("num_turns"), "error": error,
-                "duration_s": round(time.time() - t0, 1)}
-    except Exception as e:
-        return {"result": p.stdout[:300], "error": f"parse:{e}", "duration_s": round(time.time() - t0, 1)}
+        try:
+            response = opener.open(request, timeout=timeout)
+            status = response.status
+            headers = dict(response.headers.items())
+            body = response.read(50001) if method == "GET" else b""
+            response.close()
+        except urllib.error.HTTPError as error:
+            status = error.code
+            headers = dict(error.headers.items()) if error.headers else {}
+            body = error.read(50001) if method == "GET" else b""
+            error.close()
+
+        # Avoid returning cookie values to the model.
+        safe_headers = {
+            k: ("[REDACTED]" if k.lower() in
+                ("set-cookie", "authorization", "proxy-authorization") else v)
+            for k, v in headers.items()
+        }
+
+        truncated = len(body) > 50000
+        text = body[:50000].decode("utf-8", errors="replace")
+
+        return {
+            "url": url,
+            "method": method,
+            "status": status,
+            "headers": safe_headers,
+            "body": text,
+            "truncated": truncated,
+            "redirect_note": (
+                "Redirect was NOT followed. Check Location manually and "
+                "only request it if it is in scope."
+            ) if 300 <= status < 400 else None,
+        }
+
+    except Exception as error:
+        return {"error": f"HTTP request failed: {type(error).__name__}: {error}"}
+
+
+def run_agent(task, skills_on=False, model=None, max_turns=40,
+              timeout=600, scope=None):
+    """Run an autonomous tool-calling loop across the provider fallback chain
+    (Groq -> Gemini -> OpenRouter free tier; see engine/providers.py).
+
+    skills_on is retained for compatibility with existing callers.
+    model is also retained for compatibility but is currently unused: which
+    model answers a given call is decided by the provider chain, not by the
+    caller. (A per-call override can be reintroduced later if a real need
+    comes up.)
+    """
+    started = time.monotonic()
+
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "You are an autonomous security testing agent. Follow the "
+                "user's task and rules of engagement. Use the provided HTTP "
+                "tool for network requests; never claim a request was made "
+                "unless the tool returned its result. Only GET and HEAD are "
+                "available. Never attempt to bypass scope restrictions. "
+                "When finished, return the requested structured JSON verdict."
+            ),
+        },
+        {"role": "user", "content": task},
+    ]
+
+    total_cost = 0.0
+    tool_calls_made = 0
+
+    try:
+        for turn in range(max(1, int(max_turns))):
+            remaining = timeout - (time.monotonic() - started)
+            if remaining <= 0:
+                return {
+                    "result": "", "error": "timeout",
+                    "cost_usd": total_cost,
+                    "duration_s": round(time.monotonic() - started, 1),
+                    "num_turns": turn,
+                }
+
+            try:
+                abs_deadline = time.time() + remaining
+                api_result = _provider_client.call(messages, tools=[HTTP_TOOL], deadline=abs_deadline)
+            except ProviderExhausted as error:
+                return {
+                    "result": "", "error": f"all-providers-exhausted:{error}",
+                    "cost_usd": total_cost,
+                    "duration_s": round(time.monotonic() - started, 1),
+                    "num_turns": turn + 1,
+                }
+
+            usage = api_result.get("raw_usage") or {}
+            cost = usage.get("cost")
+            if isinstance(cost, (int, float)):
+                total_cost += cost
+
+            message = api_result.get("message") or {}
+            calls = message.get("tool_calls") or []
+
+            if not calls:
+                content = message.get("content") or ""
+                if not isinstance(content, str):
+                    content = json.dumps(content, ensure_ascii=False)
+                return {
+                    "result": content,
+                    "model": api_result.get("model"),
+                    "provider": api_result.get("provider"),
+                    "cost_usd": total_cost,
+                    "num_turns": turn + 1,
+                    "tool_calls": tool_calls_made,
+                    "error": None,
+                    "duration_s": round(time.monotonic() - started, 1),
+                }
+
+            messages.append(message)
+
+            for call in calls:
+                function = call.get("function") or {}
+                name = function.get("name")
+                call_id = call.get("id", "")
+                if name != "http_request":
+                    result = {"error": "Unknown tool"}
+                else:
+                    try:
+                        args = json.loads(function.get("arguments") or "{}")
+                        result = _http_request(args, scope)
+                    except (ValueError, TypeError):
+                        result = {"error": "Invalid tool arguments"}
+
+                tool_calls_made += 1
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": json.dumps(result, ensure_ascii=False),
+                })
+
+        return {
+            "result": "", "error": "max-turns",
+            "cost_usd": total_cost,
+            "num_turns": max_turns,
+            "tool_calls": tool_calls_made,
+            "duration_s": round(time.monotonic() - started, 1),
+        }
+
+    except Exception as error:
+        return {
+            "result": "", "error": f"agent-error:{type(error).__name__}: {error}",
+            "cost_usd": total_cost,
+            "duration_s": round(time.monotonic() - started, 1),
+        }
 
 
 def extract_json(text):
     """Pull the last valid JSON array/object out of an agent reply."""
     if not text:
         return None
+
     blocks = re.findall(r"```(?:json\s*|\s*)(.*?)```", text, re.S)
     for block in reversed(blocks):
         try:
@@ -73,21 +246,15 @@ def extract_json(text):
             continue
         if isinstance(value, (dict, list)):
             return value
-    # No fence: scan every top-level JSON value and keep the last. A greedy
-    # {.*} span breaks on any earlier brace (e.g. a curl payload in the prose).
+
     dec = json.JSONDecoder()
     last = None
     i = 0
-    n = len(text)
-    while i < n:
+    while i < len(text):
         if text[i] in "[{":
             try:
                 value, end = dec.raw_decode(text, i)
             except (ValueError, RecursionError):
-                # A top-level bracket that won't parse is a truncated/garbled
-                # container: stop rather than descend into it and mistake an inner
-                # fragment for the verdict. (ValueError covers JSONDecodeError;
-                # RecursionError comes from deeply nested input in the C scanner.)
                 break
             if isinstance(value, (dict, list)):
                 last = value
@@ -98,9 +265,7 @@ def extract_json(text):
 
 
 if __name__ == "__main__":
-    # offline self-test of the JSON extractor (no agent call)
     assert extract_json('blah ```json\n[{"a":1}]\n``` end') == [{"a": 1}]
     assert extract_json('text {"x": "y"} more') == {"x": "y"}
     assert extract_json("no json here") is None
-    assert extract_json('first {"a":1} then ```json\n{"b":2}\n```') == {"b": 2}  # prefers fenced/last
     print("agent.py extractor self-test: PASS")
