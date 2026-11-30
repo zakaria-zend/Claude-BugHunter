@@ -161,7 +161,7 @@ class Engine:
         for t in tech:
             self.eng.log(f"recon: service {t.get('host')} [{t.get('status')}] · {', '.join(t.get('tech', [])) or 'tech?'}")
         plat = R.platform_recon(self.scope, log=self.eng.log)        # .well-known / Firebase / OAuth / robots
-        api = R.openapi_recon(self.scope, log=self.eng.log, allow_intrusive=self.allow_intrusive)          # OpenAPI schema -> categorized + auth-sweep
+        api = R.openapi_recon(self.scope, log=self.eng.log, allow_intrusive=getattr(self, 'allow_intrusive', False))          # OpenAPI schema -> categorized + auth-sweep
         endpoints, oos = R.spa_recon(self.scope, log=self.eng.log)   # current API endpoints + JS secrets
         params = R.gather_params(self.scope, log=self.eng.log)       # all input parameters (gau historical)
         # categorize every (endpoint | param) into its applicable attack classes, expand to work units
@@ -346,7 +346,7 @@ class Engine:
                 f'{{"vulnerable":true|false,"severity":"low|medium|high|critical","evidence":"<what proves it>",'
                 f'"request":"<the winning request>","hosts_contacted":["every host you sent a request to"],'
                 f'"proof_note":"<empty, or why proof was limited by scope/read-only>"}}.')
-        r = A.run_agent(task, model=self.model, max_turns=self.max_turns, timeout=self.timeout)
+        r = A.run_agent(task, model=self.model, max_turns=self.max_turns, timeout=self.timeout, scope=getattr(self, 'scope', None), allow_intrusive=getattr(self, 'allow_intrusive', False))
         if r.get("error"):
             self.eng.log(f"hunt agent error ({it['url']}): {r['error']}")
             # Hard error (timeout / rate-limit / parse / missing CLI): the item was NOT
@@ -418,7 +418,7 @@ class Engine:
                 f"the severity. Is it a REAL, exploitable vulnerability or a false positive? "
                 f"End with a fenced ```json``` object: "
                 f'{{"real":true|false,"severity":"low|medium|high|critical","reason":"<why, incl. any scope/intrusive caveat>"}}.')
-        r = A.run_agent(task, model=self.model, max_turns=self.max_turns, timeout=self.timeout)
+        r = A.run_agent(task, model=self.model, max_turns=self.max_turns, timeout=self.timeout, scope=getattr(self, 'scope', None), allow_intrusive=getattr(self, 'allow_intrusive', False))
         if r.get("error"):
             self.eng.log(f"validate agent error: {r['error']}")
             return {"real": False, "reason": f"verify error: {r['error']}", "errored": True}
