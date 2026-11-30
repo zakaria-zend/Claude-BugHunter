@@ -40,15 +40,27 @@ ALLOWED_CONTENT_TYPES = ("application/json", "application/x-www-form-urlencoded"
 MAX_BODY_CHARS_FOR_LLM = 6000
 
 
+# Reserved so the note appended below never pushes the total past
+# MAX_BODY_CHARS_FOR_LLM. ~75 chars covers the note text plus up to
+# 11-digit numbers on both sides; _http_request only ever feeds this
+# text already capped at 50000 chars by its own network-read cap, so
+# this margin is generous in practice.
+_TRUNCATION_NOTE_BUDGET = 100
+
+
 def _truncate_body_for_llm(text):
-    """Cap response-body text before it enters conversation history.
-    Returns (possibly-truncated text, whether truncation happened)."""
+    """Cap response-body text before it enters conversation history. The
+    total output (kept text + note) never exceeds MAX_BODY_CHARS_FOR_LLM --
+    an earlier version appended the note on top of a full-length cap, which
+    could make a barely-over-the-cap input's \"truncated\" output longer than
+    the input itself. Returns (possibly-truncated text, whether truncation
+    happened)."""
     if len(text) <= MAX_BODY_CHARS_FOR_LLM:
         return text, False
-    truncated = text[:MAX_BODY_CHARS_FOR_LLM]
-    truncated += (f"\n... [truncated for context budget: showing first "
-                  f"{MAX_BODY_CHARS_FOR_LLM} of {len(text)} chars]")
-    return truncated, True
+    keep = max(0, MAX_BODY_CHARS_FOR_LLM - _TRUNCATION_NOTE_BUDGET)
+    note = (f"\n... [truncated for context budget: showing first {keep} of "
+            f"{len(text)} chars]")
+    return text[:keep] + note, True
 
 
 def _build_http_tool(allow_intrusive):

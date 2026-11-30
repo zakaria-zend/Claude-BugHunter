@@ -135,8 +135,19 @@ class TruncateBodyForLlmTests(unittest.TestCase):
     def test_truncated_body_preserves_the_prefix(self):
         text = "A" * MAX_BODY_CHARS_FOR_LLM + "B" * 1000
         result, _ = _truncate_body_for_llm(text)
-        self.assertTrue(result.startswith("A" * MAX_BODY_CHARS_FOR_LLM))
-        self.assertNotIn("B", result[:MAX_BODY_CHARS_FOR_LLM])
+        self.assertTrue(result.startswith("A"))
+        self.assertNotIn("B", result)
+
+    def test_truncated_total_length_never_exceeds_the_cap(self):
+        """The guarantee the function exists to provide: kept text + note
+        together must never exceed MAX_BODY_CHARS_FOR_LLM, even for an
+        input just barely over the cap (where the note's own overhead
+        could otherwise push the total past it)."""
+        for size in (MAX_BODY_CHARS_FOR_LLM + 1, MAX_BODY_CHARS_FOR_LLM + 50,
+                     MAX_BODY_CHARS_FOR_LLM * 10):
+            text = "x" * size
+            result, _ = _truncate_body_for_llm(text)
+            self.assertLessEqual(len(result), MAX_BODY_CHARS_FOR_LLM)
 
     def test_truncated_body_includes_a_note(self):
         text = "x" * (MAX_BODY_CHARS_FOR_LLM * 2)
