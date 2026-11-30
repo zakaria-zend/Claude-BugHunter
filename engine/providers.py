@@ -85,29 +85,95 @@ def _parse_rate_limit_headers(headers: dict) -> dict:
     return info
 
 
+# Fields that are pure provider-internal scratch content: no provider needs
+# them echoed back to continue a conversation, and Groq's strict schema
+# rejects reasoning_details outright when it appears in replayed history
+# ("property 'reasoning_details' is unsupported") — confirmed via a live
+# repro. Stripped for every provider, unconditionally.
+_ALWAYS_STRIP_KEYS = ("reasoning", "reasoning_details")
+
+
+def _strip_none_values(d: dict) -> dict:
+    """Remove keys whose value is explicit JSON null. Most providers treat
+    an omitted nullable field (e.g. content, when a message is tool-calls-
+    only) and an explicit null as equivalent, but Gemini's OpenAI-compatible
+    shim does not: it rejects content:null / refusal:null from replayed
+    history with HTTP 400 "Value is not a string: null" — confirmed via a
+    live repro. Omitting the key entirely is accepted everywhere, so that's
+    the universal safe form."""
+    return {k: v for k, v in d.items() if v is not None}
+
+
 def _strip_provider_noise(message: dict, preserve_extra_content: bool = False) -> dict:
     """
-    Some providers (Gemini) attach large opaque blobs like thought_signature
-    inside extra_content on function-call messages. For most providers this
-    is pure overhead, safe to strip. For GEMINI specifically, thought_signature
-    is REQUIRED if this same message is later sent back to Gemini as input:
-    its API rejects a function call it doesn\'t recognize with HTTP 400
-    "Function call is missing a thought_signature in functionCall parts" —
-    confirmed via a live repro. So the caller preserves it for Gemini-origin
-    messages (preserve_extra_content=True) and strips it for everyone else.
+    Normalize a provider's raw response message into a form safe to store in
+    conversation history and later replay to ANY provider — including a
+    different one than whichever produced it, via fallback. Two classes of
+    provider-specific noise, both confirmed via live 400s during a real
+    multi-provider fallback run:
+
+      - reasoning / reasoning_details (OpenRouter-origin messages carry
+        these): rejected by Groq's strict schema when replayed.
+      - explicit null-valued fields like content/refusal (OpenRouter-origin
+        messages carry these too): rejected by Gemini's shim when replayed.
+
+    Both are always stripped, for every provider.
+
+    extra_content (which carries Gemini's thought_signature) is the one
+    field preserved conditionally: Gemini's API requires every function-call
+    turn in the ENTIRE conversation history to carry a thought_signature
+    once a Gemini-produced tool call appears anywhere in it, and only Gemini
+    can produce one. So it's kept on Gemini-origin messages
+    (preserve_extra_content=True) and stripped for everyone else, where it
+    is pure overhead with no functional meaning.
     """
-    if preserve_extra_content:
-        return message
     cleaned = dict(message)
-    cleaned.pop("extra_content", None)
-    if "tool_calls" in cleaned and cleaned["tool_calls"]:
+    for key in _ALWAYS_STRIP_KEYS:
+        cleaned.pop(key, None)
+    cleaned = _strip_none_values(cleaned)
+
+    if not preserve_extra_content:
+        cleaned.pop("extra_content", None)
+
+    if cleaned.get("tool_calls"):
         new_calls = []
         for call in cleaned["tool_calls"]:
             c = dict(call)
-            c.pop("extra_content", None)
+            if not preserve_extra_content:
+                c.pop("extra_content", None)
             new_calls.append(c)
         cleaned["tool_calls"] = new_calls
+
     return cleaned
+
+
+def _history_has_non_gemini_tool_call(messages: list) -> bool:
+    """
+    True if any assistant message with tool_calls in the given history
+    lacks a preserved extra_content/thought_signature marker — i.e. it did
+    not originate from Gemini.
+
+    Relies on one invariant: extra_content is preserved ONLY on Gemini-
+    origin messages (see _strip_provider_noise / _call_one), so its presence
+    on a tool-call message, after stripping, is exactly equivalent to
+    "Gemini produced this call."
+
+    Gemini requires EVERY function-call turn in the whole conversation to
+    carry a thought_signature (confirmed via a live repro: "Function call is
+    missing a thought_signature... position 2"), and only Gemini itself can
+    produce one — there is no way to retroactively attach a signature to a
+    Groq- or OpenRouter-origin tool call. So once this returns True, Gemini
+    can never again be a valid fallback for this specific conversation;
+    callers should stop offering it rather than spend an attempt that's
+    guaranteed to fail.
+    """
+    for msg in messages:
+        if msg.get("role") != "assistant" or not msg.get("tool_calls"):
+            continue
+        has_gemini_signature = any(call.get("extra_content") for call in msg["tool_calls"])
+        if not has_gemini_signature:
+            return True
+    return False
 
 
 class ProviderClient:
@@ -139,6 +205,7 @@ class ProviderClient:
         outer timeout honest even when multiple providers fail in sequence.
         """
         last_error = None
+        gemini_unusable = _history_has_non_gemini_tool_call(messages)
 
         def _time_left():
             if deadline is None:
@@ -149,6 +216,12 @@ class ProviderClient:
             left = _time_left()
             if left is not None and left <= 0:
                 raise ProviderExhausted(f"Deadline reached before trying {provider.name}. Last error: {last_error}")
+
+            if provider.name == "gemini" and gemini_unusable:
+                logger.info(f"[{provider.name}] skipped (history already contains a non-Gemini "
+                            f"function call; Gemini requires every function-call turn to carry "
+                            f"a thought_signature, which only Gemini itself can produce)")
+                continue
 
             if self._is_cooling_down(provider.name):
                 logger.info(f"[{provider.name}] skipped (cooling down)")
