@@ -85,12 +85,19 @@ def _parse_rate_limit_headers(headers: dict) -> dict:
     return info
 
 
-def _strip_provider_noise(message: dict) -> dict:
+def _strip_provider_noise(message: dict, preserve_extra_content: bool = False) -> dict:
     """
     Some providers (Gemini) attach large opaque blobs like thought_signature
-    inside extra_content. These cost tokens/context if echoed back in history
-    and add nothing the agent can use. Strip them before storing in history.
+    inside extra_content on function-call messages. For most providers this
+    is pure overhead, safe to strip. For GEMINI specifically, thought_signature
+    is REQUIRED if this same message is later sent back to Gemini as input:
+    its API rejects a function call it doesn\'t recognize with HTTP 400
+    "Function call is missing a thought_signature in functionCall parts" —
+    confirmed via a live repro. So the caller preserves it for Gemini-origin
+    messages (preserve_extra_content=True) and strips it for everyone else.
     """
+    if preserve_extra_content:
+        return message
     cleaned = dict(message)
     cleaned.pop("extra_content", None)
     if "tool_calls" in cleaned and cleaned["tool_calls"]:
@@ -185,8 +192,16 @@ class ProviderClient:
                         continue
 
                     else:
-                        # 4xx other than 429 — likely bad request/model, don't retry this provider
-                        logger.error(f"[{provider.name}] HTTP {status}: {e}")
+                        # 4xx other than 429 — likely bad request/model, don't retry this provider.
+                        # "400 Client Error: Bad Request for url: ..." alone never says WHICH
+                        # field the API rejected — capture the response body too.
+                        body_snippet = ""
+                        if e.response is not None:
+                            try:
+                                body_snippet = e.response.text[:500]
+                            except Exception:
+                                pass
+                        logger.error(f"[{provider.name}] HTTP {status}: {e} | body: {body_snippet}")
                         last_error = e
                         break
 
@@ -223,7 +238,7 @@ class ProviderClient:
 
         data = resp.json()
         message = data["choices"][0]["message"]
-        message = _strip_provider_noise(message)
+        message = _strip_provider_noise(message, preserve_extra_content=(provider.name == "gemini"))
 
         rl = _parse_rate_limit_headers(dict(resp.headers))
         if rl:
