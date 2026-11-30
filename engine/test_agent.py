@@ -1,36 +1,110 @@
-import json
-import subprocess
+import sys
 import unittest
-from unittest.mock import patch
 
-import agent
+sys.path.insert(0, "engine")
+
+from scope import Scope
+from agent import _http_request
 
 
-class AgentResultTests(unittest.TestCase):
-    def run_result(self, returncode, **payload):
-        completed = subprocess.CompletedProcess(
-            args=["claude"], returncode=returncode,
-            stdout=json.dumps(payload), stderr="",
+class AgentHttpSafetyTests(unittest.TestCase):
+    def setUp(self):
+        self.scope = Scope(
+            ["example.com"],
+            ["admin.example.com"]
         )
-        with patch.object(agent.subprocess, "run", return_value=completed):
-            return agent.run_agent("Synthetic task")
 
-    def test_cli_error_result_remains_retryable(self):
-        result = self.run_result(
-            1, is_error=True, subtype="error_max_turns", total_cost_usd=0.01,
+    def test_out_of_scope_host_is_rejected(self):
+        result = _http_request(
+            {"url": "https://admin.example.com/", "method": "GET"},
+            self.scope
         )
-        self.assertEqual(result["error"], "error_max_turns")
-        self.assertEqual(result["cost_usd"], 0.01)
+        self.assertIn("error", result)
+        self.assertIn("Scope blocked", result["error"])
 
-    def test_nonzero_exit_with_success_shaped_output_is_an_error(self):
-        result = self.run_result(1, result="Partial output", is_error=False)
-        self.assertEqual(result["error"], "exit:1")
+    def test_post_is_rejected_by_default(self):
+        """Read-only mode (the default): POST is not available at all."""
+        result = _http_request(
+            {"url": "https://example.com/", "method": "POST"},
+            self.scope
+        )
+        self.assertIn("error", result)
+        self.assertIn("intrusive mode", result["error"])
 
-    def test_api_error_with_zero_exit_is_an_error(self):
-        result = self.run_result(0, result="API error", is_error=True)
-        self.assertEqual(result["error"], "agent-error")
+    def test_missing_scope_is_rejected(self):
+        result = _http_request(
+            {"url": "https://example.com/", "method": "GET"},
+            None
+        )
+        self.assertIn("error", result)
 
-    def test_preserves_success_and_rate_limit_classification(self):
-        self.assertIsNone(self.run_result(0, result="Completed")["error"])
-        result = self.run_result(1, result="Usage limit reached", is_error=True)
-        self.assertEqual(result["error"], "rate-limited")
+    def test_non_http_scheme_is_rejected(self):
+        result = _http_request(
+            {"url": "ftp://example.com/file", "method": "GET"},
+            self.scope
+        )
+        self.assertIn("error", result)
+
+    def test_url_credentials_are_rejected(self):
+        result = _http_request(
+            {"url": "https://user:password@example.com/", "method": "GET"},
+            self.scope
+        )
+        self.assertIn("error", result)
+
+    def test_delete_is_rejected_even_without_intrusive(self):
+        result = _http_request(
+            {"url": "https://example.com/", "method": "DELETE"},
+            self.scope,
+            allow_intrusive=False,
+        )
+        self.assertIn("error", result)
+        self.assertIn("never permitted", result["error"])
+
+    def test_delete_is_rejected_even_with_intrusive(self):
+        """DELETE must be blocked unconditionally — allow_intrusive does not unlock it."""
+        result = _http_request(
+            {"url": "https://example.com/", "method": "DELETE"},
+            self.scope,
+            allow_intrusive=True,
+        )
+        self.assertIn("error", result)
+        self.assertIn("never permitted", result["error"])
+
+    def test_post_oversized_body_is_rejected_under_intrusive(self):
+        oversized = "x" * 100_001
+        result = _http_request(
+            {"url": "https://example.com/", "method": "POST", "body": oversized},
+            self.scope,
+            allow_intrusive=True,
+        )
+        self.assertIn("error", result)
+        self.assertIn("byte cap", result["error"])
+
+    def test_post_bad_content_type_is_rejected_under_intrusive(self):
+        result = _http_request(
+            {
+                "url": "https://example.com/",
+                "method": "POST",
+                "body": "{}",
+                "content_type": "multipart/form-data",
+            },
+            self.scope,
+            allow_intrusive=True,
+        )
+        self.assertIn("error", result)
+        self.assertIn("Unsupported content_type", result["error"])
+
+    def test_put_and_patch_rejected_without_intrusive(self):
+        for method in ("PUT", "PATCH"):
+            result = _http_request(
+                {"url": "https://example.com/", "method": method},
+                self.scope,
+                allow_intrusive=False,
+            )
+            self.assertIn("error", result)
+            self.assertIn("intrusive mode", result["error"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,7 +1,15 @@
 #!/usr/bin/env python3
 """Multi-provider (Groq/Gemini/OpenRouter free tier) autonomous agent with
 scope-gated HTTP tools. Falls back across providers automatically on 429s,
-5xx errors, and bad keys — see engine/providers.py for the fallback chain."""
+5xx errors, and bad keys — see engine/providers.py for the fallback chain.
+
+Read-only by default (GET/HEAD). Under allow_intrusive=True, POST/PUT/PATCH
+are also exposed — needed for auth-bypass, IDOR-write, CSRF-token, and
+GraphQL-mutation testing, which cannot be proven with GET alone. DELETE is
+NEVER exposed through this tool, in either mode: a destructive PoC requires
+explicit human approval outside the autonomous loop, not a single CLI flag
+set once at launch.
+"""
 
 import json
 import re
@@ -17,37 +25,88 @@ from providers import ProviderClient, ProviderExhausted
 # instead of being retried on every single turn.
 _provider_client = ProviderClient()
 
-HTTP_TOOL = {
-    "type": "function",
-    "function": {
-        "name": "http_request",
-        "description": (
-            "Send one read-only HTTP request to an authorized in-scope URL. "
-            "Only GET and HEAD are supported. Redirects are not followed."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "url": {"type": "string", "description": "Full HTTP or HTTPS URL"},
-                "method": {
-                    "type": "string",
-                    "enum": ["GET", "HEAD"]
-                }
-            },
-            "required": ["url", "method"],
-            "additionalProperties": False
-        }
+READ_METHODS = ("GET", "HEAD")
+INTRUSIVE_METHODS = ("POST", "PUT", "PATCH")
+MAX_BODY_BYTES = 100_000
+ALLOWED_CONTENT_TYPES = ("application/json", "application/x-www-form-urlencoded")
+
+
+def _build_http_tool(allow_intrusive):
+    """Build the http_request tool schema. The LLM only ever sees the methods
+    actually available this run — it can't attempt or waste a turn on a
+    method that isn't offered."""
+    methods = list(READ_METHODS) + (list(INTRUSIVE_METHODS) if allow_intrusive else [])
+
+    description = (
+        "Send one HTTP request to an authorized in-scope URL. "
+        f"Allowed methods this run: {', '.join(methods)}. "
+        "DELETE is never available through this tool, regardless of mode — "
+        "a destructive proof-of-concept requires explicit human approval "
+        "outside this autonomous loop. Redirects are not followed."
+    )
+
+    properties = {
+        "url": {"type": "string", "description": "Full HTTP or HTTPS URL"},
+        "method": {"type": "string", "enum": methods},
     }
-}
+
+    if allow_intrusive:
+        properties["body"] = {
+            "type": "string",
+            "description": (
+                "Request body for POST/PUT/PATCH, as a raw string (e.g. a JSON "
+                "object or a urlencoded form string). Omit for requests with no "
+                f"body. Capped at {MAX_BODY_BYTES} bytes."
+            ),
+        }
+        properties["content_type"] = {
+            "type": "string",
+            "enum": list(ALLOWED_CONTENT_TYPES),
+            "description": "Content-Type for body. Defaults to application/json if body is set.",
+        }
+
+    return {
+        "type": "function",
+        "function": {
+            "name": "http_request",
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": properties,
+                "required": ["url", "method"],
+                "additionalProperties": False,
+            },
+        },
+    }
 
 
-def _http_request(args, scope, timeout=15):
-    """Execute a strictly read-only request after deterministic scope validation."""
+# Backward-compatible default: read-only tool schema, for anything that
+# might still import HTTP_TOOL directly instead of building one per-run.
+HTTP_TOOL = _build_http_tool(allow_intrusive=False)
+
+
+def _http_request(args, scope, allow_intrusive=False, timeout=15):
+    """Execute an HTTP request after deterministic scope validation.
+
+    GET/HEAD are always available. POST/PUT/PATCH are available only when
+    allow_intrusive=True. DELETE is rejected unconditionally — see module
+    docstring."""
     url = args.get("url", "")
     method = str(args.get("method", "")).upper()
 
-    if method not in ("GET", "HEAD"):
-        return {"error": "Only GET and HEAD are permitted"}
+    if method == "DELETE":
+        return {
+            "error": "DELETE is never permitted through this tool, in any mode. "
+                     "A destructive proof-of-concept requires explicit human "
+                     "approval outside this autonomous loop."
+        }
+
+    allowed_methods = set(READ_METHODS) | (set(INTRUSIVE_METHODS) if allow_intrusive else set())
+    if method not in allowed_methods:
+        if method in INTRUSIVE_METHODS and not allow_intrusive:
+            return {"error": f"{method} requires intrusive mode, which is not enabled for "
+                              f"this run. Only {', '.join(READ_METHODS)} are permitted."}
+        return {"error": f"Unsupported or unknown method: {method}"}
 
     if not isinstance(url, str) or not url:
         return {"error": "Missing URL"}
@@ -68,14 +127,34 @@ def _http_request(args, scope, timeout=15):
     if reason:
         return {"error": f"Scope blocked request: {reason}"}
 
+    body_bytes = None
+    content_type = None
+    if method in INTRUSIVE_METHODS:
+        raw_body = args.get("body")
+        if raw_body is not None:
+            if not isinstance(raw_body, str):
+                return {"error": "body must be a string"}
+            body_bytes = raw_body.encode("utf-8")
+            if len(body_bytes) > MAX_BODY_BYTES:
+                return {"error": f"Request body exceeds the {MAX_BODY_BYTES}-byte cap"}
+            content_type = args.get("content_type") or "application/json"
+            if content_type not in ALLOWED_CONTENT_TYPES:
+                return {"error": f"Unsupported content_type: {content_type}. "
+                                  f"Allowed: {', '.join(ALLOWED_CONTENT_TYPES)}"}
+
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *args, **kwargs):
             return None
 
+    req_headers = {"User-Agent": "Claude-BugHunter/MultiProvider"}
+    if body_bytes is not None:
+        req_headers["Content-Type"] = content_type
+
     request = urllib.request.Request(
         url,
+        data=body_bytes,
         method=method,
-        headers={"User-Agent": "Claude-BugHunter/MultiProvider"},
+        headers=req_headers,
     )
     opener = urllib.request.build_opener(NoRedirect)
 
@@ -84,12 +163,12 @@ def _http_request(args, scope, timeout=15):
             response = opener.open(request, timeout=timeout)
             status = response.status
             headers = dict(response.headers.items())
-            body = response.read(50001) if method == "GET" else b""
+            body = response.read(50001) if method in ("GET", "POST", "PUT", "PATCH") else b""
             response.close()
         except urllib.error.HTTPError as error:
             status = error.code
             headers = dict(error.headers.items()) if error.headers else {}
-            body = error.read(50001) if method == "GET" else b""
+            body = error.read(50001) if method in ("GET", "POST", "PUT", "PATCH") else b""
             error.close()
 
         # Avoid returning cookie values to the model.
@@ -120,17 +199,32 @@ def _http_request(args, scope, timeout=15):
 
 
 def run_agent(task, skills_on=False, model=None, max_turns=40,
-              timeout=600, scope=None):
+              timeout=600, scope=None, allow_intrusive=False):
     """Run an autonomous tool-calling loop across the provider fallback chain
     (Groq -> Gemini -> OpenRouter free tier; see engine/providers.py).
 
     skills_on is retained for compatibility with existing callers.
     model is also retained for compatibility but is currently unused: which
     model answers a given call is decided by the provider chain, not by the
-    caller. (A per-call override can be reintroduced later if a real need
-    comes up.)
+    caller.
+    allow_intrusive: when True, exposes POST/PUT/PATCH in addition to GET/HEAD
+    (needed for auth-bypass, IDOR-write, CSRF-token, and mutation testing).
+    DELETE is never exposed, in either mode.
     """
     started = time.monotonic()
+
+    http_tool = _build_http_tool(allow_intrusive)
+
+    intrusive_note = (
+        "POST, PUT, and PATCH are also available for this authorized "
+        "engagement, in addition to GET and HEAD. Use them only to demonstrate "
+        "the specific finding the task asks about, with the minimal payload "
+        "needed to prove it — never to explore destructively. DELETE is never "
+        "available under any circumstances; a destructive proof-of-concept "
+        "requires explicit human approval outside this tool."
+        if allow_intrusive else
+        "Only GET and HEAD are available this run (read-only mode)."
+    )
 
     messages = [
         {
@@ -139,8 +233,9 @@ def run_agent(task, skills_on=False, model=None, max_turns=40,
                 "You are an autonomous security testing agent. Follow the "
                 "user's task and rules of engagement. Use the provided HTTP "
                 "tool for network requests; never claim a request was made "
-                "unless the tool returned its result. Only GET and HEAD are "
-                "available. Never attempt to bypass scope restrictions. "
+                "unless the tool returned its result. "
+                f"{intrusive_note} "
+                "Never attempt to bypass scope restrictions. "
                 "When finished, return the requested structured JSON verdict."
             ),
         },
@@ -163,7 +258,7 @@ def run_agent(task, skills_on=False, model=None, max_turns=40,
 
             try:
                 abs_deadline = time.time() + remaining
-                api_result = _provider_client.call(messages, tools=[HTTP_TOOL], deadline=abs_deadline)
+                api_result = _provider_client.call(messages, tools=[http_tool], deadline=abs_deadline)
             except ProviderExhausted as error:
                 return {
                     "result": "", "error": f"all-providers-exhausted:{error}",
@@ -206,7 +301,7 @@ def run_agent(task, skills_on=False, model=None, max_turns=40,
                 else:
                     try:
                         args = json.loads(function.get("arguments") or "{}")
-                        result = _http_request(args, scope)
+                        result = _http_request(args, scope, allow_intrusive=allow_intrusive)
                     except (ValueError, TypeError):
                         result = {"error": "Invalid tool arguments"}
 
