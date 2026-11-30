@@ -4,7 +4,7 @@ import unittest
 sys.path.insert(0, "engine")
 
 from scope import Scope
-from agent import _http_request
+from agent import _http_request, _truncate_body_for_llm, MAX_BODY_CHARS_FOR_LLM
 
 
 class AgentHttpSafetyTests(unittest.TestCase):
@@ -23,7 +23,6 @@ class AgentHttpSafetyTests(unittest.TestCase):
         self.assertIn("Scope blocked", result["error"])
 
     def test_post_is_rejected_by_default(self):
-        """Read-only mode (the default): POST is not available at all."""
         result = _http_request(
             {"url": "https://example.com/", "method": "POST"},
             self.scope
@@ -62,7 +61,6 @@ class AgentHttpSafetyTests(unittest.TestCase):
         self.assertIn("never permitted", result["error"])
 
     def test_delete_is_rejected_even_with_intrusive(self):
-        """DELETE must be blocked unconditionally — allow_intrusive does not unlock it."""
         result = _http_request(
             {"url": "https://example.com/", "method": "DELETE"},
             self.scope,
@@ -104,6 +102,47 @@ class AgentHttpSafetyTests(unittest.TestCase):
             )
             self.assertIn("error", result)
             self.assertIn("intrusive mode", result["error"])
+
+
+class TruncateBodyForLlmTests(unittest.TestCase):
+    """
+    A single real HTTP response can be tens of thousands of bytes (confirmed
+    live: one Juice Shop endpoint returned 69KB), which alone can exceed
+    Groq's entire 8000 TPM budget once decoded to tokens -- triggering HTTP
+    413 on the very next turn. _truncate_body_for_llm caps what actually
+    enters conversation history, independent of the network-read cap in
+    _http_request (which exists only to bound socket reads).
+    """
+
+    def test_short_body_is_unchanged(self):
+        text = "short response body"
+        result, was_truncated = _truncate_body_for_llm(text)
+        self.assertEqual(result, text)
+        self.assertFalse(was_truncated)
+
+    def test_body_at_exactly_the_cap_is_unchanged(self):
+        text = "x" * MAX_BODY_CHARS_FOR_LLM
+        result, was_truncated = _truncate_body_for_llm(text)
+        self.assertEqual(result, text)
+        self.assertFalse(was_truncated)
+
+    def test_oversized_body_is_truncated(self):
+        text = "x" * (MAX_BODY_CHARS_FOR_LLM + 1)
+        result, was_truncated = _truncate_body_for_llm(text)
+        self.assertTrue(was_truncated)
+        self.assertLess(len(result), len(text))
+
+    def test_truncated_body_preserves_the_prefix(self):
+        text = "A" * MAX_BODY_CHARS_FOR_LLM + "B" * 1000
+        result, _ = _truncate_body_for_llm(text)
+        self.assertTrue(result.startswith("A" * MAX_BODY_CHARS_FOR_LLM))
+        self.assertNotIn("B", result[:MAX_BODY_CHARS_FOR_LLM])
+
+    def test_truncated_body_includes_a_note(self):
+        text = "x" * (MAX_BODY_CHARS_FOR_LLM * 2)
+        result, _ = _truncate_body_for_llm(text)
+        self.assertIn("truncated", result.lower())
+        self.assertIn(str(len(text)), result)
 
 
 if __name__ == "__main__":

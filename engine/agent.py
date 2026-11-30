@@ -30,6 +30,26 @@ INTRUSIVE_METHODS = ("POST", "PUT", "PATCH")
 MAX_BODY_BYTES = 100_000
 ALLOWED_CONTENT_TYPES = ("application/json", "application/x-www-form-urlencoded")
 
+# Separate from MAX_BODY_BYTES (the outgoing request-body cap above) and from
+# the 50000-byte network-read cap below (which only bounds socket reads).
+# This caps how much of an HTTP RESPONSE body gets embedded in the
+# tool-result message added to conversation history. Confirmed live: a
+# single Juice Shop endpoint returned 69KB in one response -- roughly
+# 17000+ tokens once decoded, more than double Groq's entire 8000 TPM
+# budget from one tool result alone, triggering HTTP 413 on the next turn.
+MAX_BODY_CHARS_FOR_LLM = 6000
+
+
+def _truncate_body_for_llm(text):
+    """Cap response-body text before it enters conversation history.
+    Returns (possibly-truncated text, whether truncation happened)."""
+    if len(text) <= MAX_BODY_CHARS_FOR_LLM:
+        return text, False
+    truncated = text[:MAX_BODY_CHARS_FOR_LLM]
+    truncated += (f"\n... [truncated for context budget: showing first "
+                  f"{MAX_BODY_CHARS_FOR_LLM} of {len(text)} chars]")
+    return truncated, True
+
 
 def _build_http_tool(allow_intrusive):
     """Build the http_request tool schema. The LLM only ever sees the methods
@@ -178,8 +198,9 @@ def _http_request(args, scope, allow_intrusive=False, timeout=15):
             for k, v in headers.items()
         }
 
-        truncated = len(body) > 50000
+        network_truncated = len(body) > 50000
         text = body[:50000].decode("utf-8", errors="replace")
+        text, llm_truncated = _truncate_body_for_llm(text)
 
         return {
             "url": url,
@@ -187,7 +208,7 @@ def _http_request(args, scope, allow_intrusive=False, timeout=15):
             "status": status,
             "headers": safe_headers,
             "body": text,
-            "truncated": truncated,
+            "truncated": network_truncated or llm_truncated,
             "redirect_note": (
                 "Redirect was NOT followed. Check Location manually and "
                 "only request it if it is in scope."
