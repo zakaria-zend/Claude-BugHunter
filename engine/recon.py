@@ -421,6 +421,8 @@ def _katana_urls(scope, log, depth=2, timeout=150):
 def _probe(url, timeout=12, allow=None):
     """GET url, return (status_code, body). Status-aware (unlike _get). Redirects are
     followed one hop at a time only while allow(next) holds; allow=None follows none."""
+    if allow is not None and not allow(url):
+        return 0, ""
     import subprocess
 
     def one(u):
@@ -592,7 +594,7 @@ def platform_recon(scope, log=print):
     items, seen = [], set()
     for seed in scope.seeds:
         u = urlparse(seed if "://" in seed else "https://" + seed)
-        base = f"{u.scheme or 'https'}://{u.hostname}"
+        base = f"{u.scheme or 'https'}://{u.netloc}"
         if base in seen:
             continue
         seen.add(base)
