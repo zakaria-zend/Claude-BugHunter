@@ -103,6 +103,43 @@ class AgentHttpSafetyTests(unittest.TestCase):
             self.assertIn("error", result)
             self.assertIn("intrusive mode", result["error"])
 
+    def test_unexpected_argument_is_rejected(self):
+        """A model emitting arguments outside the declared schema (observed
+        live: a fabricated 'headers' key, apparently attempting to forge an
+        Authorization header) must be rejected explicitly -- this tool
+        never sends caller-supplied headers."""
+        result = _http_request(
+            {
+                "url": "https://example.com/",
+                "method": "GET",
+                "headers": {"Authorization": "Bearer forged"},
+            },
+            self.scope,
+        )
+        self.assertIn("error", result)
+        self.assertIn("Unsupported argument", result["error"])
+        self.assertIn("headers", result["error"])
+
+    def test_known_optional_arguments_are_not_rejected(self):
+        """body/content_type are legitimate under intrusive mode -- the
+        unexpected-argument check must not flag them."""
+        result = _http_request(
+            {
+                "url": "https://example.com/",
+                "method": "POST",
+                "body": "{}",
+                "content_type": "application/json",
+            },
+            self.scope,
+            allow_intrusive=True,
+        )
+        # Reaches a real network attempt (not a validation error) -- in this
+        # sandboxed test environment that will fail for an unrelated reason
+        # (DNS/network), which is fine; the point is it's NOT rejected for
+        # "Unsupported argument".
+        if "error" in result:
+            self.assertNotIn("Unsupported argument", result["error"])
+
 
 class TruncateBodyForLlmTests(unittest.TestCase):
     """

@@ -159,10 +159,28 @@ def _http_request(args, scope, allow_intrusive=False, timeout=15):
     if reason:
         return {"error": f"Scope blocked request: {reason}"}
 
+    # The model is only ever offered url/method/body/content_type (see
+    # _build_http_tool) -- but a model can still emit extra arguments
+    # outside the declared schema (observed live: a fabricated "headers"
+    # key, apparently an attempt to forge an Authorization header to probe
+    # around a 401/403). Reject that explicitly rather than silently
+    # ignoring or accepting it: this tool never sends caller-supplied
+    # headers, full stop.
+    unexpected = set(args) - {"url", "method", "body", "content_type"}
+    if unexpected:
+        return {"error": f"Unsupported argument(s): {', '.join(sorted(unexpected))}. "
+                          f"This tool only accepts url, method, body, and content_type -- "
+                          f"it never sends caller-supplied headers."}
+
     body_bytes = None
     content_type = None
     if method in INTRUSIVE_METHODS:
         raw_body = args.get("body")
+        # A model can emit body:null explicitly (observed live) instead of
+        # omitting the key entirely -- Groq's strict schema validator
+        # rejects that before it even reaches us, so this null check is
+        # for defense in depth / other callers, not something we've seen
+        # pass through from Groq itself.
         if raw_body is not None:
             if not isinstance(raw_body, str):
                 return {"error": "body must be a string"}
