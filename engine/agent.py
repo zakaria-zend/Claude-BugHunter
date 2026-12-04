@@ -63,6 +63,81 @@ def _truncate_body_for_llm(text):
     return text[:keep] + note, True
 
 
+# Separate from MAX_BODY_CHARS_FOR_LLM (caps ONE response body at creation
+# time). This caps the TOTAL size of the conversation sent on each API
+# call. Confirmed live: several per-turn-capped tool results, plus the
+# system prompt, _roe() text, task text, and tool schema, can still sum
+# past Groq's entire 8000 TPM budget by turn 2-3 of a conversation, even
+# though no single message exceeds its own cap. ~4 chars/token (same
+# heuristic used throughout this project, e.g. _roe()'s ~174-token
+# estimate). 20000 chars leaves headroom under 8000 tokens for the tool
+# schema and the model's own completion. Tuned for Groq specifically (the
+# tightest of the three budgets); shrinking the payload never hurts Gemini
+# or OpenRouter even if their own limits differ.
+MAX_CONVERSATION_CHARS_FOR_BUDGET = 20_000
+KEEP_RECENT_TOOL_RESULTS_FULL = 1
+MIN_COMPACTABLE_CONTENT_CHARS = 300
+
+
+def _message_size(message):
+    """Approximate serialized size of one message, for budget accounting."""
+    return len(json.dumps(message, ensure_ascii=False))
+
+
+def _compact_tool_result_content(content):
+    """Shrink one tool-result message's content to a short summary,
+    preserving url/method/status if present so the model isn\'t flying
+    completely blind about what that turn did."""
+    try:
+        parsed = json.loads(content)
+    except (TypeError, ValueError):
+        parsed = None
+    note = {"note": f"[compacted for context budget -- original was {len(content)} chars]"}
+    if isinstance(parsed, dict):
+        for key in ("url", "method", "status"):
+            if key in parsed:
+                note[key] = parsed[key]
+    return json.dumps(note, ensure_ascii=False)
+
+
+def _compact_conversation_for_budget(messages, max_chars=MAX_CONVERSATION_CHARS_FOR_BUDGET):
+    """
+    Keep the conversation\'s total serialized size under max_chars by
+    shrinking OLDER tool-result messages\' content, oldest first, stopping
+    as soon as the budget is met. Never touches system/user/assistant
+    messages, and never touches the content of the most recent
+    KEEP_RECENT_TOOL_RESULTS_FULL tool results -- those are what the model
+    is actively reasoning about right now. Best-effort: if nothing left is
+    legitimately compactable, the result can still exceed max_chars.
+
+    Returns a NEW list (does not mutate the input or the caller\'s own
+    growing history) -- only the outgoing API payload is shrunk; run_agent
+    still keeps the full, uncompacted conversation for its own bookkeeping.
+    """
+    total = sum(_message_size(m) for m in messages)
+    if total <= max_chars:
+        return messages
+
+    tool_indices = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+    compactable = (tool_indices[:-KEEP_RECENT_TOOL_RESULTS_FULL]
+                   if KEEP_RECENT_TOOL_RESULTS_FULL else tool_indices)
+
+    result = list(messages)
+    for i in compactable:
+        if total <= max_chars:
+            break
+        original = result[i]
+        content = original.get("content", "")
+        if not isinstance(content, str) or len(content) <= MIN_COMPACTABLE_CONTENT_CHARS:
+            continue
+        new_message = dict(original)
+        new_message["content"] = _compact_tool_result_content(content)
+        total -= (_message_size(original) - _message_size(new_message))
+        result[i] = new_message
+
+    return result
+
+
 def _build_http_tool(allow_intrusive):
     """Build the http_request tool schema. The LLM only ever sees the methods
     actually available this run — it can't attempt or waste a turn on a
@@ -313,7 +388,8 @@ def run_agent(task, skills_on=False, model=None, max_turns=40,
 
             try:
                 abs_deadline = time.time() + remaining
-                api_result = _provider_client.call(messages, tools=[http_tool], deadline=abs_deadline)
+                outgoing_messages = _compact_conversation_for_budget(messages)
+                api_result = _provider_client.call(outgoing_messages, tools=[http_tool], deadline=abs_deadline)
             except ProviderExhausted as error:
                 return {
                     "result": "", "error": f"all-providers-exhausted:{error}",
